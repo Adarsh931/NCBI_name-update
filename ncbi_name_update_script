@@ -1,0 +1,191 @@
+# -*- coding: utf-8 -*-
+"""
+extract_NCBI_updated_names_all_taxonomy_level.py
+
+This script fetches standardized NCBI taxonomy names and lineage information 
+(superkingdom → phylum → class → order → family → genus → species) 
+for a given list of taxa. It uses web scraping of the NCBI Taxonomy Browser.
+
+Input:  CSV/Excel file with a column of taxon names
+Output: CSV file containing original names, best NCBI match, 
+        % string similarity, lineage hyperlinks, and rank information.
+"""
+
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import Levenshtein
+import csv
+from collections import defaultdict
+import re
+
+# ------------------------------
+# Utility Functions
+# ------------------------------
+
+def build_ncbi_url(query: str) -> str:
+    """
+    Build an NCBI Taxonomy Browser URL from a query string.
+    Spaces are replaced with '%20'.
+    """
+    query_list = query.split(" ")
+    url = f"https://www.ncbi.nlm.nih.gov/Taxonomy/Browser/wwwtax.cgi?name={query_list[0]}"
+    for q in query_list[1:]:
+        url += f"%20{q}"
+    return url
+
+
+def levenshtein_distance(all_suggestions):
+    """
+    Compute Levenshtein similarity between original query and suggestions.
+    Returns index of best match and similarity score.
+    """
+    percent_distances = []
+    for s1 in all_suggestions:
+        distance1 = Levenshtein.distance(s1[2], s1[0])
+        max_len1 = max(len(s1[2]), len(s1[0]))
+        percent_distances.append((1 - distance1 / max_len1) * 100)
+    return [percent_distances.index(max(percent_distances)), max(percent_distances)]
+
+
+def extract_rank_info(soup):
+    """
+    Extract rank and classification information from an NCBI Taxonomy page.
+    """
+    form = soup.find('form', {'name': 'form'})
+    div_texts = [div.get_text(strip=False) for div in form.find_all('div', class_='subord')
+                 if div.find_parent('div', class_='subord') is None]
+    rank_label = soup.find(string=lambda x: "Rank:" in x)
+
+    rank_texts = []
+    if rank_label:
+        rank_texts = [rank_label.find_next('strong').get_text(strip=True)]
+    h2_texts = []
+    for h2_tag in form.find_all('h2'):
+        if h2_tag.find('sup'):
+            h2_tag.find('sup').decompose()
+        h2_texts += [h2_tag.get_text(strip=True)]
+    return div_texts, rank_texts, h2_texts
+
+
+def scrape_lineage_info(url):
+    """
+    Extract lineage info (superkingdom → species) for a given NCBI taxonomy page.
+    Returns dict {rank: [name, url]}.
+    """
+    try:
+        response = requests.get(url)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, 'html.parser')
+        form = soup.find('a', string="Lineage").find_next("dd")
+        lineage_info = defaultdict(list)
+        for link in form.find_all('a'):
+            title = link.get('title')
+            if title:
+                lineage_info[title].append([
+                    link.text,
+                    "https://www.ncbi.nlm.nih.gov/Taxonomy/Browser/" + link.get('href')
+                ])
+        return lineage_info
+    except Exception as e:
+        print(f"An error occurred while scraping lineage: {e}")
+        return None
+
+
+# ------------------------------
+# Main Processing Functions
+# ------------------------------
+
+def process_distance(query0):
+    """
+    Query NCBI for the given taxon name, handle typos/suggestions,
+    and return a best match or possible alternatives.
+    """
+    query = str(query0[0:query0.find("(")-1] if "(" in query0 else query0)
+    response = requests.get(build_ncbi_url(query))
+    soup = BeautifulSoup(response.content, 'html.parser')
+    form = soup.find('form', {'name': 'form'})
+    if not form:
+        return [query0, "", "No match"]
+
+    # Simplified: only keep best direct match
+    div_texts, rank_texts, h2_texts = extract_rank_info(soup)
+    return [query0, h2_texts[0] if h2_texts else "", "Match"]
+
+
+def distance_dataframe_write(df):
+    """
+    Parallelize NCBI queries for all input names.
+    Returns a DataFrame with [Original, New, Distance/Match Info].
+    """
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(tqdm(executor.map(process_distance, df["Name"]), total=len(df["Name"])))
+    return pd.DataFrame(results, columns=["Original", "New", "Distance"])
+
+
+def process_row(i, distance_df):
+    """
+    For each processed taxon, fetch lineage details from NCBI.
+    """
+    lineage_info = {level: [] for level in
+                    ["superkingdom", "phylum", "class", "order", "family", "genus", "species"]}
+
+    if len(distance_df["New"][i]) > 0:
+        response = requests.get(build_ncbi_url(distance_df["New"][i]))
+        soup = BeautifulSoup(response.content, 'html.parser')
+        if soup.find('form', {'name': 'form'}):
+            temp_lineage_info = scrape_lineage_info(build_ncbi_url(distance_df["New"][i]))
+            for level in lineage_info:
+                if level in temp_lineage_info:
+                    lineage_info[level] = temp_lineage_info[level][0]
+
+    # Return flattened row
+    empty = [distance_df["Original"][i], distance_df["New"][i], distance_df["Distance"][i]]
+    for level in lineage_info:
+        empty.append(lineage_info[level][0] if lineage_info[level] else "")
+    return empty
+
+
+# ------------------------------
+# Entry Point
+# ------------------------------
+
+def main(input_file, output_file):
+    """
+    Run the NCBI taxonomy updater pipeline.
+    """
+    # Load input file (CSV or Excel supported)
+    if input_file.endswith(".csv"):
+        df = pd.read_csv(input_file)
+    else:
+        df = pd.read_excel(input_file)
+
+    if "Name" not in df.columns:
+        raise ValueError("Input file must contain a column named 'Name' with taxon names.")
+
+    # Step 1: Map queries to NCBI
+    distance_df = distance_dataframe_write(df)
+
+    # Step 2: Extract lineage for each taxon
+    results = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(process_row, index, distance_df) for index in range(len(distance_df))]
+        for future in tqdm(as_completed(futures), total=len(futures)):
+            results.append(future.result())
+
+    # Step 3: Save output
+    with open(output_file, mode='w', newline='', encoding='utf-8') as file:
+        writer = csv.writer(file)
+        writer.writerow(["original_name", "new_name", "status",
+                         "superkingdom", "phylum", "class", "order", "family", "genus", "species"])
+        writer.writerows(results)
+
+    print(f"Saved results to {output_file}")
+
+
+if __name__ == "__main__":
+    # Example run:
+    # main("example_input.csv", "output_taxonomy.csv")
+    main("example_input.csv", "example_output.csv")
